@@ -1,5 +1,5 @@
-#ifndef PC_CORE_PORTABLE_H
-#define PC_CORE_PORTABLE_H
+#ifndef PC_CORE_CORE_H
+#define PC_CORE_CORE_H
 
 /*
  * Includes
@@ -180,4 +180,10 @@ static inline uint64_t read_tsc(void) {
     return (TraitName##Mut){.ops = &impl_ops, .data = data};                   \
   }
 
-#endif // !
+/*
+ * Constants
+ */
+
+#define CACHE_LINE_SIZE 64
+
+#endif // PC_CORE_CORE_H

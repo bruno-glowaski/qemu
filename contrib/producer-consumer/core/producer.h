@@ -2,10 +2,6 @@
 #define PC_CORE_PRODUCER_H
 
 #include "common.h"
-#include "measurement.h"
-#include "spsc_queue.h"
-#include "portable.h"
-#include "transport.h"
 
 typedef struct {
   Costs costs;

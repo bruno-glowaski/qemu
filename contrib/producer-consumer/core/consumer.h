@@ -1,10 +1,6 @@
 #ifndef PC_CORE_CONSUMER_H
 #define PC_CORE_CONSUMER_H
 
-#include "measurement.h"
-#include "spsc_queue.h"
-#include "portable.h"
-#include "transport.h"
 #include "common.h"
 
 typedef struct {

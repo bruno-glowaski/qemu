@@ -16,8 +16,6 @@
  * #define PC_LOG(fmt, ...) printk("[hc-producer] " fmt "\n", ##__VA_ARGS__)
  */
 
-#include "../core/portable.h"
-#include "../core/transport.h"
 #include "../core/producer.h"
 #include "../hc-common/abi.h"
 #include "../linux-kernel/common.h"

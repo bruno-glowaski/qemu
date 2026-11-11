@@ -35,11 +35,6 @@
  * ##__VA_ARGS__)
  */
 
-#include "contrib/producer-consumer/core/portable.h"
-#include "contrib/producer-consumer/core/spsc_queue.h"
-#include "contrib/producer-consumer/core/transport.h"
-#include "contrib/producer-consumer/core/measurement.h"
-#include "contrib/producer-consumer/core/common.h"
 #include "contrib/producer-consumer/core/consumer.h"
 #include "contrib/producer-consumer/hc-common/abi.h"
 
