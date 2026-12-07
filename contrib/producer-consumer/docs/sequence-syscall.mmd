@@ -1,0 +1,27 @@
+sequenceDiagram
+  accTitle: sequence-syscall
+  participant P as Producer (User program)
+  participant C as Consumer (Kernel)
+  P->>C: open
+  Note over C: Consumer setups the queue, starts the consumer thread and waits on the barrier
+  C->>P: fd
+  P->>C: IOCTL_CONFIG + ioctl_config_in (event_path)
+  Note over C: Consumer registers the event_path as the target file to output events
+  C->>P: ioctl_config_out
+  Note over P: Confirms whether the ABI and/or the method is compatible
+  break if incompatible
+    P->>C: close
+    Note over C: Destroys context
+  end
+  P->>C: mmap
+  Note over P,C: Kernel maps queue pages onto userspace
+  C->>P: queue start (void*)
+  P->>C: IOCTL_WAIT_BARRIER
+  loop
+    P->>C: packet
+    C->>P: free slot (+notification?)
+  end
+  P->>C: close
+  Note over P: destroy context & close
+  Note over C: destroy context
+

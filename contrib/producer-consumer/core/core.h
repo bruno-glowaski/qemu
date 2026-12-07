@@ -9,6 +9,7 @@
 
 #include <linux/types.h>
 #include <linux/compiler.h>
+#include <linux/stddef.h>
 
 #include <asm/tsc.h>
 
@@ -18,6 +19,7 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 
 #endif // __KERNEL__
 
@@ -158,6 +160,8 @@ static inline uint64_t read_tsc(void) {
  */
 
 #define declare_trait(TraitName, OpsStruct)                                    \
+  _Pragma("GCC diagnostic push");                                              \
+  _Pragma("GCC diagnostic ignored \"-Wunused-function\"");                     \
   typedef struct TraitName##Const {                                            \
     const OpsStruct *ops;                                                      \
     const void *data;                                                          \
@@ -169,16 +173,20 @@ static inline uint64_t read_tsc(void) {
   static inline TraitName##Const As##TraitName##Const(                         \
       TraitName##Mut fat_ptr) {                                                \
     return (TraitName##Const){.ops = fat_ptr.ops, .data = fat_ptr.data};       \
-  }
+  }                                                                            \
+  _Pragma("GCC diagnostic pop");
 
 #define declare_impl(ImplName, TraitName, impl_ops)                            \
+  _Pragma("GCC diagnostic push");                                              \
+  _Pragma("GCC diagnostic ignored \"-Wunused-function\"");                     \
   static inline TraitName##Const ImplName##As##TraitName##Const(               \
       const ImplName *data) {                                                  \
     return (TraitName##Const){.ops = &impl_ops, .data = data};                 \
   }                                                                            \
   static inline TraitName##Mut ImplName##As##TraitName##Mut(ImplName *data) {  \
     return (TraitName##Mut){.ops = &impl_ops, .data = data};                   \
-  }
+  }                                                                            \
+  _Pragma("GCC diagnostic pop");
 
 /*
  * Constants

@@ -28,7 +28,6 @@
 #define HC_MSIX_PBA_OFFSET 0x0800
 
 enum hc_abi_version { HC_ABI_VERSION_1_0 = 0 };
-enum hc_mode { HC_MODE_POLL = 0, HC_MODE_SLEEP = 1, HC_MODE_NOTIFY = 2 };
 enum hc_side_status {
   HC_SIDE_STATUS_PENDING = 0,
   HC_SIDE_STATUS_READY = 1,

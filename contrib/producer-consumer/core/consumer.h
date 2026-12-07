@@ -2,6 +2,11 @@
 #define PC_CORE_CONSUMER_H
 
 #include "common.h"
+#include "portable.h"
+
+#ifndef WAIT_MODE
+#error "WAIT_MODE must be defined to WAIT_MODE_POLL, WAIT_MODE_SLEEP or WAIT_MODE_NOTIFY"
+#endif // WAIT_MODE
 
 typedef struct {
   PerPacketEvents *data;
@@ -82,6 +87,7 @@ static inline int run_consumer(const ConsumerInfo *info) {
           mbarrier();
         }
 
+#if WAIT_MODE == WAIT_MODE_NOTIFY
         spsc_queue_request_signal_for_consumer(queue);
 
         // A packet might have been published between the prior peek and
@@ -90,11 +96,33 @@ static inline int run_consumer(const ConsumerInfo *info) {
         if (packet != NULL) {
           break;
         }
+#endif // WAIT_MODE == WAIT_MODE_NOTIFY
 
 #ifdef PC_LOG
         PC_LOG("WAIT_UNTIL START");
 #endif // PC_LOG
+#if WAIT_MODE == WAIT_MODE_NOTIFY
         res = transport.ops->wait_until(transport);
+#else /* WAIT_MODE_POLL or WAIT_MODE_SLEEP: tick until data or completion */
+        for (;;) {
+#if WAIT_MODE == WAIT_MODE_SLEEP
+          res = transport.ops->sleep(transport, costs.sleep);
+          if (res != 0) {
+            goto end;
+          }
+#else /* WAIT_MODE_POLL */
+          portable_cpu_relax();
+#endif
+          packet = spsc_queue_peek_pop(queue);
+          if (packet != NULL) {
+            break;
+          }
+          if (transport.ops->is_closed(AsTransportConst(transport))) {
+            res = CRCLOSED;
+            goto end;
+          }
+        }
+#endif // WAIT_MODE == WAIT_MODE_NOTIFY
 #ifdef PC_LOG
         PC_LOG("WAIT_UNTIL END");
 #endif // PC_LOG
@@ -109,7 +137,9 @@ static inline int run_consumer(const ConsumerInfo *info) {
 
         packet = spsc_queue_peek_pop(queue);
       } while (packet == NULL);
+#if WAIT_MODE == WAIT_MODE_NOTIFY
       spsc_queue_clear_signal_for_consumer(queue);
+#endif // WAIT_MODE == WAIT_MODE_NOTIFY
     } else {
       resume_start = 0;
       resume_end = 0;
@@ -148,6 +178,7 @@ static inline int run_consumer(const ConsumerInfo *info) {
                               });
     spsc_queue_commit_pop(queue);
 
+#if WAIT_MODE == WAIT_MODE_NOTIFY
     if (spsc_queue_producer_needs_signal(queue)) {
       notify_start = read_tsc();
       res = transport.ops->notify(transport);
@@ -161,6 +192,10 @@ static inline int run_consumer(const ConsumerInfo *info) {
       notify_start = 0;
       notify_end = 0;
     }
+#else
+    notify_start = 0;
+    notify_end = 0;
+#endif // WAIT_MODE == WAIT_MODE_NOTIFY
   }
 
 end:

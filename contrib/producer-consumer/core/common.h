@@ -2,12 +2,25 @@
 #define PC_CORE_COMMON_H
 
 #include "core.h"
+#include <stdint.h>
+
+enum wait_mode {
+  WAIT_MODE_POLL = 0,
+  WAIT_MODE_SLEEP = 1,
+  WAIT_MODE_NOTIFY = 2
+};
+
+typedef struct {
+  uint32_t abi_version;
+  uint32_t wait_mode;
+} HandshakeInfo;
 
 typedef struct {
   tsc_t yield;
   tsc_t resume;
   tsc_t work;
   tsc_t notify;
+  tsc_t sleep;
 } Costs;
 
 typedef struct {
@@ -187,6 +200,13 @@ typedef struct TransportMut TransportMut;
  */
 typedef struct TransportOps {
   /*
+   * Exchanges handshakes with the other side to confirm ABI parity, sending ABI
+   * info this endpoint expects, and receiving the other endpoint ABI info it
+   * expects.
+   */
+  int (*exchange_handshake)(TransportMut self, HandshakeInfo *recv);
+
+  /*
    * Returns the memory address of the shared queue.
    */
   SPSCQueue *(*get_queue)(TransportConst self);
@@ -198,15 +218,27 @@ typedef struct TransportOps {
   int (*ready_barrier_wait)(TransportMut self);
 
   /*
+   * WAIT_MODE == WAIT_MODE_NOTIFY only.
+   *
    * Sends a notification to the other side of the link.
    */
   int (*notify)(TransportMut self);
 
   /*
-   * Waits until a notification is signaled from the other side. Returns 0 on
-   * success, negative on error, positive on completion.
+   * WAIT_MODE == WAIT_MODE_NOTIFY only.
+   *
+   * Blocks until a packet is available or the transport is completed. Returns
+   * 0 on success, negative on error, positive on completion.
    */
   int (*wait_until)(TransportMut self);
+
+  /*
+   * WAIT_MODE == WAIT_MODE_SLEEP only.
+   *
+   * Sleeps for approximately duration_in_cycles TSC cycles. Implementations
+   * clamp the duration to the system's minimum sleep granularity.
+   */
+  int (*sleep)(TransportMut self, uint64_t duration_in_cycles);
 
   /*
    * Checks if the transport has been broken.
