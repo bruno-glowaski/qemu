@@ -4,8 +4,13 @@
 #include "common.h"
 #include "portable.h"
 
+#ifndef ABI_VERSION
+#error "ABI_VERSION must be defined to a value"
+#endif // ABI_VERSION
+
 #ifndef WAIT_MODE
-#error "WAIT_MODE must be defined to WAIT_MODE_POLL, WAIT_MODE_SLEEP or WAIT_MODE_NOTIFY"
+#error                                                                         \
+    "WAIT_MODE must be defined to WAIT_MODE_POLL, WAIT_MODE_SLEEP or WAIT_MODE_NOTIFY"
 #endif // WAIT_MODE
 
 typedef struct {
@@ -48,11 +53,25 @@ static inline int run_consumer(const ConsumerInfo *info) {
   RuntimeMut runtime = info->runtime;
   TransportMut transport = info->transport;
   EventBuffer *events = info->events;
+  HandshakeInfo handshake = {0};
 
   costs = info->costs;
   queue = transport.ops->get_queue(AsTransportConst(transport));
 
   runtime.ops->fix_hart(runtime);
+
+  res = transport.ops->exchange_handshake(transport, &handshake);
+  if (res < 0) {
+    goto end;
+  }
+  if (handshake.abi_version != ABI_VERSION) {
+    res = -EINVAL;
+    goto end;
+  }
+  if (handshake.wait_mode != WAIT_MODE) {
+    res = -EINVAL;
+    goto end;
+  }
 
 #ifdef PC_LOG
   PC_LOG("BARRIER START");

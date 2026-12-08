@@ -32,9 +32,9 @@
 #define WAIT_MODE WAIT_MODE_NOTIFY
 #endif // WAIT_MODE
 
+#include "../sc-common/abi.h"
 #include "../core/consumer.h"
 #include "../linux-kernel/common.h"
-#include "../sc-common/abi.h"
 
 struct sc_ctx {
   struct wait_queue_head_t waitq;
@@ -44,6 +44,8 @@ struct sc_ctx {
   void *vaddr;
   struct sc_queue_control *control;
   SPSCQueue *queue;
+  HandshakeInfo producer_handshake;
+  bool handshake_done;
   char event_path[SC_PATH_MAX];
   struct task_struct *thread;
   bool prod_closed;
@@ -85,8 +87,16 @@ MODULE_PARM_DESC(event_len, "event buffer capacity in packets");
 
 static int sc_kernel_transport_exchange_handshake(TransportMut self,
                                                   HandshakeInfo *recv) {
-  (void)self;
-  (void)recv;
+  ScKernelTransport *ctx = self.data;
+  int ret;
+
+  ret = wait_event_interruptible(ctx->waitq,
+                                 ctx->handshake_done || ctx->prod_closed);
+  if (ret)
+    return ret;
+  if (ctx->prod_closed)
+    return -ESHUTDOWN;
+  *recv = ctx->producer_handshake;
   return 0;
 }
 
@@ -349,12 +359,19 @@ static long sc_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
     if (copy_from_user(&recv, (void __user *)arg, sizeof(recv)))
       return -EFAULT;
     if (recv.abi_version != SC_ABI_VERSION_1_0 ||
-        recv.wait_mode != WAIT_MODE)
+        recv.wait_mode != WAIT_MODE) {
+      pr_err("sc-consumer: handshake mismatch: abi %u (want %u), "
+             "wait_mode %u (want %u)\n",
+             recv.abi_version, SC_ABI_VERSION_1_0, recv.wait_mode, WAIT_MODE);
       return -EINVAL;
+    }
+    ctx->producer_handshake = recv;
     send.abi_version = SC_ABI_VERSION_1_0;
     send.wait_mode = WAIT_MODE;
     if (copy_to_user((void __user *)arg, &send, sizeof(send)))
       return -EFAULT;
+    ctx->handshake_done = true;
+    wake_up_interruptible(&ctx->waitq);
     return 0;
   }
   case IOCTL_SC_CONFIG: {

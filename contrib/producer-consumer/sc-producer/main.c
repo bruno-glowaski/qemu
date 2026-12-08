@@ -14,9 +14,9 @@
 #endif // WAIT_MODE
 
 #include "../core/common.h"
+#include "../sc-common/abi.h"
 #include "../core/producer.h"
 #include "../linux-user/common.h"
-#include "../sc-common/abi.h"
 
 typedef struct {
   int fd;
@@ -32,6 +32,7 @@ static int syscall_transport_exchange_handshake(TransportMut self,
   };
   const SyscallTransport *st = self.data;
   if (ioctl(st->fd, IOCTL_SC_HANDSHAKE, &send) < 0) {
+    perror("ioctl(HANDSHAKE)\n");
     return -errno;
   }
   *recv = send;
@@ -149,20 +150,6 @@ int main(int argc, char **argv) {
 
   if (ioctl(transport.fd, IOCTL_SC_CONFIG, &config) < 0) {
     perror("ioctl(CONFIG)\n");
-    res = 1;
-    goto close_fd;
-  }
-
-  if (config.abi_version != ABI_VERSION) {
-    fprintf(stderr, "abi_version mismatch: expected %u; got %u\n", ABI_VERSION,
-            config.abi_version);
-    res = 1;
-    goto close_fd;
-  }
-
-  if (config.wait_mode != WAIT_MODE) {
-    fprintf(stderr, "wait_mode mismatch: expected %u; got %u\n", WAIT_MODE,
-            config.wait_mode);
     res = 1;
     goto close_fd;
   }
