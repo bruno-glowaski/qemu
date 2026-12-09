@@ -23,11 +23,16 @@
 #define HC_REG_SHARED_SIZE 0x018
 // WO 32-bit
 #define HC_REG_DOORBELL 0x020
+// WO 32-bit: producer's ABI version (handshake, written by producer)
+#define HC_REG_PROD_ABI 0x024
+// WO 32-bit: producer's wait mode (handshake, written by producer)
+#define HC_REG_PROD_MODE 0x028
 
 #define HC_MSIX_TABLE_OFFSET 0x0000
 #define HC_MSIX_PBA_OFFSET 0x0800
 
-enum hc_abi_version { HC_ABI_VERSION_1_0 = 0 };
+enum hc_abi_version { HC_ABI_VERSION_1_0 = 0, HC_ABI_VERSION_1_1 = 1 };
+#define ABI_VERSION HC_ABI_VERSION_1_1
 enum hc_side_status {
   HC_SIDE_STATUS_PENDING = 0,
   HC_SIDE_STATUS_READY = 1,

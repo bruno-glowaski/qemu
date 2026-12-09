@@ -6,6 +6,7 @@
 #include <linux/uaccess.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
+#include <linux/errno.h>
 
 /*
  * Comment/Uncomment to toggle debugging. Causes delays and may ruin
@@ -16,11 +17,15 @@
  * #define PC_LOG(fmt, ...) printk("[hc-producer] " fmt "\n", ##__VA_ARGS__)
  */
 
-#include "../core/producer.h"
+#ifndef WAIT_MODE
+#define WAIT_MODE WAIT_MODE_NOTIFY
+#endif // WAIT_MODE
+
 #include "../hc-common/abi.h"
+#include "../core/producer.h"
 #include "../linux-kernel/common.h"
 
-#define HCP_MODE HC_MODE_NOTIFY
+#define HCP_MODE WAIT_MODE
 
 struct hcp_run_config {
   __u64 yield_cost;
@@ -120,11 +125,40 @@ static void hc_producer_close(TransportMut self) {
   writel(HC_SIDE_STATUS_CLOSED, prod->regs + HC_REG_PROD_STATUS);
 }
 
+static int hc_producer_exchange_handshake(TransportMut self,
+                                          HandshakeInfo *recv) {
+  const HCProducer *prod = self.data;
+
+  /*
+   * Publish this side's (abi, mode) to the consumer, then ring the doorbell
+   * so the consumer (blocked in its exchange op) can read them.
+   */
+  writel(ABI_VERSION, prod->regs + HC_REG_PROD_ABI);
+  writel(WAIT_MODE, prod->regs + HC_REG_PROD_MODE);
+  writel(0, prod->regs + HC_REG_DOORBELL);
+
+  /*
+   * Read the consumer's (abi, mode).
+   */
+  recv->abi_version = readl(prod->regs + HC_REG_ABI_VERSION);
+  recv->wait_mode = readl(prod->regs + HC_REG_MODE);
+
+  return 0;
+}
+
+static int hc_producer_sleep(TransportMut self, uint64_t duration_in_cycles) {
+  (void)self;
+  (void)duration_in_cycles;
+  return -ENOTSUP;
+}
+
 static const TransportOps hc_producer_transport_ops = {
+    .exchange_handshake = hc_producer_exchange_handshake,
     .get_queue = hc_producer_get_queue,
     .ready_barrier_wait = hc_producer_wait_ready_barrier,
-    .wait_until = hc_producer_wait_until,
     .notify = hc_producer_notify,
+    .wait_until = hc_producer_wait_until,
+    .sleep = hc_producer_sleep,
     .is_closed = hc_producer_is_closed,
     .close = hc_producer_close,
 };
@@ -250,9 +284,9 @@ static int hc_producer_probe(struct pci_dev *pdev,
   }
 
   hc_abi_version = readl(prod->regs + HC_REG_ABI_VERSION);
-  if (hc_abi_version != HC_ABI_VERSION_1_0) {
+  if (hc_abi_version != HC_ABI_VERSION_1_1) {
     dev_err(&pdev->dev, "ABI version mismatch (expected: %u; got: %u)\n",
-            HC_ABI_VERSION_1_0, hc_abi_version);
+            HC_ABI_VERSION_1_1, hc_abi_version);
     return -EINVAL;
   }
 

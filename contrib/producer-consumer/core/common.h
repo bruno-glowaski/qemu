@@ -4,11 +4,13 @@
 #include "core.h"
 #include <stdint.h>
 
-enum wait_mode {
-  WAIT_MODE_POLL = 0,
-  WAIT_MODE_SLEEP = 1,
-  WAIT_MODE_NOTIFY = 2
-};
+//
+// Preprocessor constants (not a C enum) so the run loops can
+// compile-time-dispatch on WAIT_MODE via #if. Values are the wire ABI.
+//
+#define WAIT_MODE_POLL 0
+#define WAIT_MODE_SLEEP 1
+#define WAIT_MODE_NOTIFY 2
 
 typedef struct {
   uint32_t abi_version;

@@ -35,8 +35,12 @@
  * ##__VA_ARGS__)
  */
 
-#include "contrib/producer-consumer/core/consumer.h"
+#ifndef WAIT_MODE
+#define WAIT_MODE WAIT_MODE_NOTIFY
+#endif // WAIT_MODE
+
 #include "contrib/producer-consumer/hc-common/abi.h"
+#include "contrib/producer-consumer/core/consumer.h"
 
 #define TYPE_HC_CONSUMER "hc-consumer"
 #define HC_CONSUMER(obj) OBJECT_CHECK(HCConsumer, obj, TYPE_HC_CONSUMER)
@@ -59,6 +63,8 @@ typedef struct {
 
   atomic_uint32_t cons_status;
   atomic_uint32_t prod_status;
+  atomic_uint32_t prod_abi_version;
+  atomic_uint32_t prod_wait_mode;
 
   MemoryRegion regs_mr;
   EventNotifier doorbell;
@@ -116,7 +122,7 @@ static int hc_consumer_ready_barrier_wait(TransportMut self) {
   HCConsumer *cons = self.data;
   au32_store_release(&cons->cons_status, HC_SIDE_STATUS_READY);
   for (;;) {
-    if (au32_load_acquire(&cons->prod_status) == HC_SIDE_STATUS_PENDING) {
+    if (au32_load_acquire(&cons->prod_status) != HC_SIDE_STATUS_PENDING) {
       return 0;
     }
     if (au32_load_acquire(&cons->cons_status) == HC_SIDE_STATUS_CLOSED) {
@@ -189,11 +195,63 @@ static void hc_consumer_close(TransportMut self) {
   event_notifier_set(&cons->interrupt);
 }
 
+static int hc_consumer_exchange_handshake(TransportMut self,
+                                          HandshakeInfo *recv) {
+  HCConsumer *cons = self.data;
+
+  struct pollfd pfds[2] = {
+      {
+          .fd = event_notifier_get_fd(&cons->doorbell),
+          .events = POLLIN,
+      },
+      {
+          .fd = event_notifier_get_fd(&cons->interrupt),
+          .events = POLLIN,
+      },
+  };
+
+  for (;;) {
+    int ret = poll(pfds, ARRAY_SIZE(pfds), -1);
+
+    if (ret < 0 && errno == EINTR) {
+      continue;
+    }
+
+    if (ret < 0) {
+      return -errno;
+    }
+
+    if (pfds[0].revents & POLLIN) {
+      event_notifier_test_and_clear(&cons->doorbell);
+      recv->abi_version = au32_load_acquire(&cons->prod_abi_version);
+      recv->wait_mode = au32_load_acquire(&cons->prod_wait_mode);
+      return 0;
+    }
+
+    if (pfds[1].revents & POLLIN) {
+      event_notifier_test_and_clear(&cons->interrupt);
+      return CRINTERRUPTED;
+    }
+
+    if ((pfds[0].revents | pfds[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) {
+      return -EIO;
+    }
+  }
+}
+
+static int hc_consumer_sleep(TransportMut self, uint64_t duration_in_cycles) {
+  (void)self;
+  (void)duration_in_cycles;
+  return -ENOTSUP;
+}
+
 static const TransportOps hc_consumer_transport_ops = {
+    .exchange_handshake = hc_consumer_exchange_handshake,
     .get_queue = hc_consumer_get_queue,
     .ready_barrier_wait = hc_consumer_ready_barrier_wait,
-    .wait_until = hc_consumer_wait_until,
     .notify = hc_consumer_notify,
+    .wait_until = hc_consumer_wait_until,
+    .sleep = hc_consumer_sleep,
     .is_closed = hc_consumer_is_closed,
     .close = hc_consumer_close,
 };
@@ -205,9 +263,9 @@ static uint64_t hc_consumer_regs_read(void *opaque, hwaddr addr,
   HCConsumer *cons = opaque;
   switch (addr) {
   case HC_REG_ABI_VERSION:
-    return HC_ABI_VERSION_1_0;
+    return HC_ABI_VERSION_1_1;
   case HC_REG_MODE:
-    return HC_MODE_NOTIFY;
+    return WAIT_MODE;
   case HC_REG_CONS_STATUS:
     return au32_load_acquire(&cons->cons_status);
   case HC_REG_SHARED_SIZE:
@@ -225,6 +283,12 @@ static void hc_consumer_regs_write(void *opaque, hwaddr addr, uint64_t value,
   switch (addr) {
   case HC_REG_PROD_STATUS:
     au32_store_release(&cons->prod_status, (uint32_t)value);
+    break;
+  case HC_REG_PROD_ABI:
+    au32_store_release(&cons->prod_abi_version, (uint32_t)value);
+    break;
+  case HC_REG_PROD_MODE:
+    au32_store_release(&cons->prod_wait_mode, (uint32_t)value);
     break;
   case HC_REG_DOORBELL:
     /*
@@ -347,6 +411,8 @@ static void hc_consumer_realize(PCIDevice *pdev, Error **errp) {
 
   au32_store_release(&cons->cons_status, HC_SIDE_STATUS_PENDING);
   au32_store_release(&cons->prod_status, HC_SIDE_STATUS_PENDING);
+  au32_store_release(&cons->prod_abi_version, 0);
+  au32_store_release(&cons->prod_wait_mode, 0);
 
   event_data = g_new0(PerPacketEvents, cons->config.event_len);
   if (event_data == NULL) {
