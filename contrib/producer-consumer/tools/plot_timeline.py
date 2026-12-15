@@ -28,6 +28,9 @@ with open(sys.argv[1]) as f:
         if not row or all(not value.strip() for value in row):
             continue
 
+        if row[0].startswith("#"):
+            continue  # run header (#config line); no data in it
+
         if len(row) != COLUMN_COUNT:
             raise ValueError(
                 f"Row {row_number}: expected {COLUMN_COUNT} columns, "
