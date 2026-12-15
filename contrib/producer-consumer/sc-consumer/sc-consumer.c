@@ -13,9 +13,12 @@
  * CSV to the path from the CONFIG ioctl.
  */
 
+#include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/kthread.h>
+#include <linux/ktime.h>
 #include <linux/miscdevice.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -53,6 +56,7 @@ struct sc_ctx {
   Costs costs;
   EventBuffer events;
   PerPacketEvents *events_data;
+  double cycles_per_ns;
 };
 
 typedef struct sc_ctx ScKernelTransport;
@@ -84,6 +88,10 @@ MODULE_PARM_DESC(queue_len, "SPSC queue capacity in packets");
 static u32 event_len = 1000;
 module_param(event_len, uint, 0444);
 MODULE_PARM_DESC(event_len, "event buffer capacity in packets");
+
+static char *run_id = "";
+module_param(run_id, charp, 0444);
+MODULE_PARM_DESC(run_id, "run identifier recorded in the event CSV header");
 
 static int sc_kernel_transport_exchange_handshake(TransportMut self,
                                                   HandshakeInfo *recv) {
@@ -141,9 +149,29 @@ static int sc_kernel_transport_notify(TransportMut self) {
 
 static int sc_kernel_transport_sleep(TransportMut self,
                                     uint64_t duration_in_cycles) {
-  (void)self;
-  (void)duration_in_cycles;
-  return -ENOTSUP;
+  ScKernelTransport *ctx = self.data;
+  ktime_t expires;
+  u64 ns;
+  long ret;
+
+  if (ctx->cycles_per_ns <= 0.0) {
+    return -ENOTSUP;
+  }
+
+  ns = (u64)((double)duration_in_cycles / ctx->cycles_per_ns + 0.5);
+  expires = ktime_add_ns(ns_to_ktime(ktime_get_ns()), (long)ns);
+
+  /*
+   * A real sleep: yield the CPU on an hrtimer (no busy-wait). Interruptible
+   * by signal; the producer's wake_up_interruptible(&ctx->waitq) cannot reach
+   * this hrtimer sleep, so packets never interrupt the nap. kthread_stop()
+   * at sc_release tears it down.
+   */
+  ret = schedule_hrtimeout_range_k(&expires, 0, TASK_INTERRUPTIBLE);
+  if (ret < 0) {
+    return -ERESTARTSYS;
+  }
+  return 0;
 }
 
 static bool sc_kernel_transport_is_closed(TransportConst self) {
@@ -178,11 +206,38 @@ static void sc_write_csv(ScKernelTransport *ctx)
   int off;
   uint64_t i;
 
-  f = filp_open(ctx->event_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  f = filp_open(ctx->event_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
   if (IS_ERR(f)) {
     pr_err("sc-consumer: can't open %s\n", ctx->event_path);
     return;
   }
+
+  /*
+   * Append this run's header + event rows. The #config line keeps
+   * multiple runs sharing one file separable; cycles_per_ns is
+   * fixed-point x1e6.
+   */
+  off = snprintf(line, sizeof(line),
+                 "#config %s,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+                 run_id, WAIT_MODE, (unsigned long)queue_len,
+                 (unsigned long)event_len, (unsigned long)ctx->costs.yield,
+                 (unsigned long)ctx->costs.resume, (unsigned long)ctx->costs.work,
+                 (unsigned long)ctx->costs.notify, (unsigned long)ctx->costs.sleep,
+                 (unsigned long)(ctx->cycles_per_ns * 1e6));
+  if (off > 0 && off < (int)sizeof(line)) {
+    kernel_write(f, line, off, &pos);
+  } else {
+    pr_err("sc-consumer: run header truncated (run_id too long?)\n");
+  }
+
+  pr_info("sc-consumer: run '%s' config: wait_mode=%u queue_len=%lu "
+          "event_len=%lu yield=%lu resume=%lu work=%lu notify=%lu "
+          "sleep=%lu cycles_per_ns=%lu\n",
+          run_id, WAIT_MODE, (unsigned long)queue_len,
+          (unsigned long)event_len, (unsigned long)ctx->costs.yield,
+          (unsigned long)ctx->costs.resume, (unsigned long)ctx->costs.work,
+          (unsigned long)ctx->costs.notify, (unsigned long)ctx->costs.sleep,
+          (unsigned long)(ctx->cycles_per_ns * 1e6));
 
   for (i = 0; i < ctx->events.len; i++) {
     const PerPacketEvents *e = &ctx->events.data[i];
@@ -293,6 +348,19 @@ static int sc_open(struct inode *inode, struct file *file)
     goto vunmap;
   }
   event_buffer_init(ctx->events_data, event_len, &ctx->events);
+
+  /* Measure TSC frequency so the sleep op can turn `Costs.sleep` cycles into
+   * an hrtimer interval. One-time ~10 ms, in the producer's open context. */
+  {
+    u64 t0 = read_tsc(), t1;
+    u64 n0 = ktime_get_ns(), n1;
+
+    usleep_range(10000, 10000); // ~10 ms
+    t1 = read_tsc();
+    n1 = ktime_get_ns();
+    ctx->cycles_per_ns =
+        (n1 > n0) ? (double)(t1 - t0) / (double)(n1 - n0) : 0.0;
+  }
 
   ctx->thread = kthread_run(sc_consumer_thread, ctx, "sc-consumer");
   if (IS_ERR(ctx->thread)) {

@@ -7,6 +7,8 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/prctl.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef WAIT_MODE
@@ -22,6 +24,7 @@ typedef struct {
   int fd;
   void *mmap_control;
   void *mmap_queue;
+  double cycles_per_ns;
 } SyscallTransport;
 
 static int syscall_transport_exchange_handshake(TransportMut self,
@@ -86,9 +89,25 @@ static int syscall_transport_notify(TransportMut self) {
 }
 
 static int syscall_transport_sleep(TransportMut self, uint64_t duration_in_cycles) {
-  (void)self;
-  (void)duration_in_cycles;
-  return -ENOTSUP;
+  const SyscallTransport *st = self.data;
+  struct timespec ts;
+  uint64_t ns;
+
+  if (st->cycles_per_ns <= 0.0) {
+    return -ENOTSUP;
+  }
+
+  ns = (uint64_t)((double)duration_in_cycles / st->cycles_per_ns + 0.5);
+  ts.tv_sec = ns / 1000000000ULL;
+  ts.tv_nsec = (long)(ns % 1000000000ULL);
+
+  if (clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL) != 0) {
+    if (errno == EINTR) {
+      return CRINTERRUPTED;
+    }
+    return -errno;
+  }
+  return 0;
 }
 
 static void syscall_transport_close(TransportMut self) {
@@ -140,6 +159,21 @@ int main(int argc, char **argv) {
   }
 
   linux_user_runtime_setup();
+
+  /* The SLEEP nap is a real sleep, not a busy-wait. Short nanosleeps get the
+   * thread's timer_slack_ns (50 us by default) added on top, so clear it so
+   * we sleep for the interval `Costs.sleep` actually requests. */
+  (void)prctl(PR_SET_TIMERSLACK, 0);
+
+  /* Measure TSC frequency so the sleep op can turn `Costs.sleep` cycles into
+   * a nanosleep interval. One-time ~10 ms, before the handshake. */
+  {
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000}; // 10 ms
+    uint64_t t0 = read_tsc();
+
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+    transport.cycles_per_ns = (double)(read_tsc() - t0) / 10e6;
+  }
 
   transport.fd = open("/dev/sc-queue", O_RDWR);
   if (transport.fd == -1) {

@@ -7,6 +7,9 @@
 #include <linux/mutex.h>
 #include <linux/wait.h>
 #include <linux/errno.h>
+#include <linux/ktime.h>
+#include <linux/sched.h>
+#include <linux/delay.h>
 
 /*
  * Comment/Uncomment to toggle debugging. Causes delays and may ruin
@@ -61,6 +64,8 @@ typedef struct hc_producer_device {
   bool msix_enabled;
 
   struct mutex run_lock;
+
+  double cycles_per_ns;
 } HCProducer;
 
 static irqreturn_t hc_irq(int irq, void *data) {
@@ -147,9 +152,28 @@ static int hc_producer_exchange_handshake(TransportMut self,
 }
 
 static int hc_producer_sleep(TransportMut self, uint64_t duration_in_cycles) {
-  (void)self;
-  (void)duration_in_cycles;
-  return -ENOTSUP;
+  HCProducer *prod = self.data;
+  u64 ns;
+  ktime_t expires;
+  long ret;
+
+  if (prod->cycles_per_ns <= 0.0) {
+    return -ENOTSUP;
+  }
+
+  ns = (u64)((double)duration_in_cycles / prod->cycles_per_ns + 0.5);
+  expires = ktime_add_ns(ns_to_ktime(ktime_get_ns()), (long)ns);
+
+  /*
+   * Yield the CPU on an hrtimer. Interruptible by signal (SIGINT); the
+   * MSI-X (packet) doorbell is NOT waited on, so packets never interrupt
+   * the nap.
+   */
+  ret = schedule_hrtimeout_range_k(&expires, 0, TASK_INTERRUPTIBLE);
+  if (ret < 0) {
+    return CRINTERRUPTED;
+  }
+  return 0;
 }
 
 static const TransportOps hc_producer_transport_ops = {
@@ -331,6 +355,22 @@ static int hc_producer_probe(struct pci_dev *pdev,
 
     devm_free_irq(&pdev->dev, prod->irq, prod);
     goto err_disable_msix;
+  }
+
+  /*
+   * Measure the TSC frequency (feeds the SLEEP nap: cycles -> ns).
+   * A one-time ~10 ms reference sleep, bracketed by rdtsc and the
+   * monotonic clock.
+   */
+  {
+    u64 t0 = read_tsc(), t1;
+    u64 n0 = ktime_get_ns(), n1;
+
+    usleep_range(10000, 10000); // ~10 ms
+    t1 = read_tsc();
+    n1 = ktime_get_ns();
+    prod->cycles_per_ns = (n1 > n0) ? (double)(t1 - t0) / (double)(n1 - n0)
+                                    : 0.0;
   }
 
   return 0;

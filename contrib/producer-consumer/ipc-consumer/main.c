@@ -30,19 +30,39 @@ static PerPacketEvents events_data[IPC_EVENT_LEN];
 static EventBuffer events;
 
 /*
- * Control plane: write the run's events to the event path, 16 u64 columns
+ * Control plane: append the run's events to the event path. The run starts
+ * with a #config header line (run config + fixed-point x1e6 cycles_per_ns)
+ * so that runs sharing one file stay separable, followed by 16 u64 columns
  * per row, component-major (producer's 8 then consumer's 8), the exact
  * layout tools/plot_timeline.py consumes.
  */
-static void ipc_write_csv(const char *path) {
+static void ipc_write_csv(const char *path, const char *run_id,
+                          const Costs *costs, double cycles_per_ns) {
   FILE *f;
   uint64_t i;
 
-  f = fopen(path, "w");
+  f = fopen(path, "a");
   if (f == NULL) {
     fprintf(stderr, "ipc-consumer: %s: %s\n", path, strerror(errno));
     return;
   }
+
+  fprintf(
+      f, "#config %s,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+      run_id, (unsigned)WAIT_MODE, (unsigned long long)IPC_QUEUE_LEN,
+      (unsigned long long)IPC_EVENT_LEN, (unsigned long long)costs->yield,
+      (unsigned long long)costs->resume, (unsigned long long)costs->work,
+      (unsigned long long)costs->notify, (unsigned long long)costs->sleep,
+      (unsigned long long)(cycles_per_ns * 1e6));
+  fprintf(stderr,
+          "ipc-consumer: run '%s' config: wait_mode=%u queue_len=%llu "
+          "event_len=%llu yield=%llu resume=%llu work=%llu notify=%llu "
+          "sleep=%llu cycles_per_ns=%llu\n",
+          run_id, (unsigned)WAIT_MODE, (unsigned long long)IPC_QUEUE_LEN,
+          (unsigned long long)IPC_EVENT_LEN, (unsigned long long)costs->yield,
+      (unsigned long long)costs->resume, (unsigned long long)costs->work,
+      (unsigned long long)costs->notify, (unsigned long long)costs->sleep,
+      (unsigned long long)(cycles_per_ns * 1e6));
 
   for (i = 0; i < events.len; i++) {
     const PerPacketEvents *e = &events.data[i];
@@ -88,6 +108,21 @@ int main(int argc, char **argv) {
   char sock_path[IPC_PATH_MAX] = IPC_DEFAULT_SOCK_PATH;
   int cpu = 1;
   int n;
+  char *run_id = "";
+
+  /* Extract --run-id before cost parsing (it takes a value, not a number). */
+  for (int i = 1; i < argc; i++) {
+    if (strcmp(argv[i], "--run-id") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "ipc: missing value for --run-id\n");
+        return 1;
+      }
+      run_id = argv[i + 1];
+      memmove(&argv[i], &argv[i + 2], (argc - i - 1) * sizeof(*argv));
+      argc -= 2;
+      break;
+    }
+  }
 
   Costs costs;
   int parsed = ipc_parse_costs(argc, argv, &costs);
@@ -97,7 +132,7 @@ int main(int argc, char **argv) {
   argc = parsed;
   if (argc < 2 || argc > 4) {
     fprintf(stderr,
-            "usage: %s <event-path> [socket-path] [cpu] "
+            "usage: %s <event-path> [socket-path] [cpu] [--run-id ID] "
             "[--yield N --resume N --work N --notify N --sleep N]\n",
             argv[0]);
     return 1;
@@ -124,7 +159,7 @@ int main(int argc, char **argv) {
   }
   if (cpu < 0 || cpu >= 256) {
     fprintf(stderr,
-            "usage: %s <event-path> [socket-path] [cpu] "
+            "usage: %s <event-path> [socket-path] [cpu] [--run-id ID] "
             "[--yield N --resume N --work N --notify N --sleep N]\n",
             argv[0]);
     return 1;
@@ -269,7 +304,7 @@ int main(int argc, char **argv) {
   }
 
   if (events.len > 0) {
-    ipc_write_csv(event_path);
+    ipc_write_csv(event_path, run_id, &costs, transport.cycles_per_ns);
   }
 
   if (res == CRINTERRUPTED) {

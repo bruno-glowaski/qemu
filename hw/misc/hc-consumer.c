@@ -24,6 +24,10 @@
 #include <string.h>
 #include <sys/poll.h>
 #include <sys/ioctl.h>
+#include <sys/timerfd.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
 
 /*
  * Comment/Uncomment to toggle debugging. Causes delays and may ruin
@@ -52,6 +56,7 @@ typedef struct {
   Costs costs;
 
   char *output_path;
+  char *run_id;
 } HCConsumerConfig;
 
 typedef struct {
@@ -75,6 +80,9 @@ typedef struct {
   uint64_t shared_size;
   MemoryRegion shared_mr;
   SPSCQueue *queue;
+
+  int timer_fd;
+  double cycles_per_ns;
 
   QemuThread worker_thread;
 } HCConsumer;
@@ -240,9 +248,60 @@ static int hc_consumer_exchange_handshake(TransportMut self,
 }
 
 static int hc_consumer_sleep(TransportMut self, uint64_t duration_in_cycles) {
-  (void)self;
-  (void)duration_in_cycles;
-  return -ENOTSUP;
+  HCConsumer *cons = self.data;
+  struct itimerspec its;
+  struct pollfd pfds[2];
+  uint64_t ns;
+
+  if (cons->cycles_per_ns <= 0.0) {
+    return -ENOTSUP;
+  }
+
+  ns = (uint64_t)((double)duration_in_cycles / cons->cycles_per_ns + 0.5);
+  its.it_value.tv_sec = ns / 1000000000ULL;
+  its.it_value.tv_nsec = (long)(ns % 1000000000ULL);
+  its.it_interval.tv_sec = 0;
+  its.it_interval.tv_nsec = 0;
+
+  if (timerfd_settime(cons->timer_fd, 0, &its, NULL) < 0) {
+    return -errno;
+  }
+
+  /*
+   * Wake on the one-shot timer (normal expiry) or the teardown interrupt
+   * (early exit). The packet doorbell is deliberately NOT polled, so
+   * packets can never interrupt the nap.
+   */
+  pfds[0].fd = cons->timer_fd;
+  pfds[0].events = POLLIN;
+  pfds[1].fd = event_notifier_get_fd(&cons->interrupt);
+  pfds[1].events = POLLIN;
+
+  for (;;) {
+    int ret = poll(pfds, 2, -1);
+
+    if (ret < 0 && errno == EINTR) {
+      continue;
+    }
+    if (ret < 0) {
+      return -errno;
+    }
+    if (pfds[1].revents & POLLIN) {
+      event_notifier_test_and_clear(&cons->interrupt);
+      return CRINTERRUPTED;
+    }
+    if (pfds[0].revents & POLLIN) {
+      uint64_t expirations;
+      ssize_t r = read(cons->timer_fd, &expirations, sizeof(expirations));
+      if (r < 0) {
+        return -errno;
+      }
+      return 0;
+    }
+    if ((pfds[0].revents | pfds[1].revents) & (POLLERR | POLLHUP | POLLNVAL)) {
+      return -EIO;
+    }
+  }
 }
 
 static const TransportOps hc_consumer_transport_ops = {
@@ -334,7 +393,8 @@ static void *consume(void *opaque) {
   res = run_consumer(&info);
 
   int fd =
-      qemu_create(cons->config.output_path, O_WRONLY | O_TRUNC, 0644, NULL);
+      qemu_create(cons->config.output_path, O_WRONLY | O_CREAT | O_APPEND,
+                 0644, NULL);
   if (fd < 0) {
     error_report("failed to create output file: %s", strerror(errno));
     goto skip_output;
@@ -347,6 +407,33 @@ static void *consume(void *opaque) {
   }
 
   info_report("hc-consumer: tsc info (offset: %lu)", tsc_offset);
+
+  /*
+   * Append this run's header + event rows. The #config line keeps multiple
+   * runs sharing one file separable; cycles_per_ns is fixed-point x1e6.
+   */
+  info_report("hc-consumer: run '%s' config: wait_mode=%u queue_len=%lu "
+              "event_len=%lu yield=%lu resume=%lu work=%lu notify=%lu "
+              "sleep=%lu cycles_per_ns=%lu",
+              cons->config.run_id, (unsigned)WAIT_MODE,
+              (unsigned long)cons->config.queue_len,
+              (unsigned long)cons->config.event_len,
+              (unsigned long)cons->config.costs.yield,
+              (unsigned long)cons->config.costs.resume,
+              (unsigned long)cons->config.costs.work,
+              (unsigned long)cons->config.costs.notify,
+              (unsigned long)cons->config.costs.sleep,
+              (unsigned long)(cons->cycles_per_ns * 1e6));
+  dprintf(fd, "#config %s,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu\n",
+          cons->config.run_id, (unsigned)WAIT_MODE,
+          (unsigned long)cons->config.queue_len,
+          (unsigned long)cons->config.event_len,
+          (unsigned long)cons->config.costs.yield,
+          (unsigned long)cons->config.costs.resume,
+          (unsigned long)cons->config.costs.work,
+          (unsigned long)cons->config.costs.notify,
+          (unsigned long)cons->config.costs.sleep,
+          (unsigned long)(cons->cycles_per_ns * 1e6));
   for (uint64_t i = 0; i < cons->events.len; i++) {
     PerPacketEvents event = cons->events.data[i];
 
@@ -413,6 +500,23 @@ static void hc_consumer_realize(PCIDevice *pdev, Error **errp) {
   au32_store_release(&cons->prod_status, HC_SIDE_STATUS_PENDING);
   au32_store_release(&cons->prod_abi_version, 0);
   au32_store_release(&cons->prod_wait_mode, 0);
+
+  /*
+   * One-shot timerfd + TSC frequency (feeds the SLEEP nap: cycles -> ns).
+   * A one-time ~10 ms measurement.
+   */
+  cons->timer_fd = timerfd_create(CLOCK_MONOTONIC, 0);
+  if (cons->timer_fd < 0) {
+    error_setg(errp, "failed to create timerfd: %s", strerror(errno));
+    goto err_free_events;
+  }
+  {
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 10000000}; // 10 ms
+    uint64_t t0 = read_tsc();
+    clock_nanosleep(CLOCK_MONOTONIC, 0, &ts, NULL);
+    uint64_t t1 = read_tsc();
+    cons->cycles_per_ns = (double)(t1 - t0) / 10e6;
+  }
 
   event_data = g_new0(PerPacketEvents, cons->config.event_len);
   if (event_data == NULL) {
@@ -495,6 +599,10 @@ err_del_eventfds:
   event_notifier_cleanup(&cons->doorbell);
   event_notifier_cleanup(&cons->interrupt);
 err_free_events:
+  if (cons->timer_fd >= 0) {
+    close(cons->timer_fd);
+    cons->timer_fd = -1;
+  }
   g_free(cons->events.data);
 }
 
@@ -503,6 +611,11 @@ static void hc_consumer_unrealize(PCIDevice *pdev) {
 
   hc_consumer_close(HCConsumerAsTransportMut(cons));
   qemu_thread_join(&cons->worker_thread);
+
+  if (cons->timer_fd >= 0) {
+    close(cons->timer_fd);
+    cons->timer_fd = -1;
+  }
 
   memory_region_del_eventfd(&cons->regs_mr, HC_REG_DOORBELL, 4, false, 0,
                             &cons->doorbell);
@@ -517,6 +630,8 @@ static void hc_consumer_unrealize(PCIDevice *pdev) {
 static void hc_consumer_init(Object *obj) {
   HCConsumer *cons = HC_CONSUMER(obj);
   cons->config.output_path = g_strdup("./output.csv");
+  cons->config.run_id = g_strdup("");
+  cons->timer_fd = -1;
 }
 
 static const Property hc_consumer_properties[] = {
@@ -529,6 +644,7 @@ static const Property hc_consumer_properties[] = {
     DEFINE_PROP_UINT64("notify-cost", HCConsumer, config.costs.notify, 3000),
 
     DEFINE_PROP_STRING("output-path", HCConsumer, config.output_path),
+    DEFINE_PROP_STRING("run-id", HCConsumer, config.run_id),
 };
 
 static void hc_consumer_class_init(ObjectClass *klass, const void *data) {
