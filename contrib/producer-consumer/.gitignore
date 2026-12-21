@@ -1,0 +1,7 @@
+# Downloaded/Generated files
+vm/seed.img
+vm/ubuntu-base.img
+vm/ubuntu-dev.qcow2
+
+# Outputs
+*.csv
