@@ -1,0 +1,101 @@
+#cloud-config
+hostname: ubuntu-dev
+manage_etc_hosts: true
+
+users:
+  - name: test
+    gecos: Test Account
+    groups: [adm, sudo]
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    lock_passwd: false
+    plain_text_passwd: password
+
+chpasswd:
+  expire: false
+
+package_update: true
+packages:
+  - curl
+  - git
+  - vim
+  - tmux
+  - build-essential
+  - linux-headers-generic
+  - kmod
+  - make
+  - gcc
+  - bc
+  - flex
+  - bison
+  - libelf-dev
+  - libssl-dev
+  - dwarves
+
+runcmd:
+  - |
+    set -e
+
+    # 0. runcmd runs in the config stage, which precedes the 'packages'
+    #    section (a final-stage module) - so on a first boot git is not
+    #    installed yet. Install it here if needed; afterwards a no-op.
+    command -v git >/dev/null 2>&1 || apt-get install -y git
+
+    # Log what runcmd actually did, so failures are diagnosable from the
+    # journal alone (no serial output is needed).
+    log=/var/log/hc-vm-setup.log
+    exec >>"$log" 2>&1
+    echo "=== hc-vm setup run ==="
+
+    # 1. Keep the serial console clean: remove every console= token from the
+    #    GRUB kernel command lines so neither the kernel nor systemd writes
+    #    boot or shutdown logs to it (without a kernel console, /dev/console
+    #    no longer points at ttyS0 either). Other cmdline parameters are
+    #    preserved.
+    #    The cloud image also drops a settings file under /etc/default/grub.d
+    #    (50-cloudimg-settings.cfg) that re-injects console=; strip from every
+    #    cmdline source, not just /etc/default/grub. update-grub sources both.
+    #    Everything still lands in the journal - export it manually when
+    #    needed:
+    #      journalctl -o short-iso -b > boot.log    # this boot (systemd+kernel)
+    #      journalctl -k -b        > kernel.log     # kernel only
+    for f in /etc/default/grub /etc/default/grub.d/*.cfg; do
+      [ -f "$f" ] || continue
+      for var in GRUB_CMDLINE_LINUX GRUB_CMDLINE_LINUX_DEFAULT; do
+        line=$(sed -n "s/^${var}=//p" "$f" | head -n 1)
+        [ -n "$line" ] || continue
+        value=${line#\"}
+        value=${value%\"}
+        kept=$(printf '%s\n' $value | grep -v '^console=' | tr '\n' ' ')
+        kept=${kept% }
+        sed -i "s|^${var}=.*|${var}=\"${kept}\"|" "$f"
+      done
+    done
+    if update-grub; then echo "update-grub OK"; else echo "update-grub FAILED"; fi
+
+    # 2. Serial login does not come from the kernel console; the image ships
+    #    serial-getty@ttyS0 - make sure it stays enabled (idempotent).
+    #    Do NOT enable getty@ttyS0 on top of it: two gettys on one TTY fight
+    #    over the login prompt.
+    systemctl enable serial-getty@ttyS0
+
+    # 3. Clone the repo for the test user; it must end up owned (and
+    #    modifiable) by test, not by the root user that performed the clone.
+    if [ ! -d /home/test/qemu/.git ]; then
+      git clone --branch hyperpipe --single-branch \
+        https://github.com/bruno-glowaski/qemu.git /home/test/qemu
+    fi
+    chown -R test:test /home/test/qemu
+
+    # 4. The in-kernel producer/consumer components (hc-producer.ko, the
+    #    linux-kernel/ runtime) must run inside Linux 6.8, and the module
+    #    must be built against headers matching the running kernel.
+    #    Checked last so a mismatch cannot hide the setup above; still fails
+    #    loudly.
+    case "$(uname -r)" in
+      6.8.*) ;;
+      *) echo "expected kernel 6.8.*, got $(uname -r)" >&2; exit 1 ;;
+    esac
+    test -d "/usr/src/linux-headers-$(uname -r)" || {
+      echo "missing headers for $(uname -r)" >&2; exit 1;
+    }
