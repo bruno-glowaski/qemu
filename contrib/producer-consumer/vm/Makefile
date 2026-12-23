@@ -1,4 +1,4 @@
-SHELL := /bin/bash
+# POSIX sh only: /bin/bash does not exist on NixOS, and nothing here needs it.
 include versions.env
 export
 
