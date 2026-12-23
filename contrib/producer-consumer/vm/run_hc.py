@@ -71,7 +71,8 @@ GUEST_PASSWORD = "password"
 # core/ headers are ABI-pinned and both sides compile them separately).
 # GUEST_SRC is also where user-data clones the repo.
 GUEST_SRC = "/home/test/qemu/contrib/producer-consumer/hc-producer"
-GUEST_KO = GUEST_SRC + "/build/hc-producer.ko"
+# kbuild links external modules into M= (the source dir), not into MO=.
+GUEST_KO = GUEST_SRC + "/hc-producer.ko"
 GUEST_TEST_PY = GUEST_SRC + "/test.py"
 GUEST_KDIR = "/lib/modules/$(uname -r)/build"
 

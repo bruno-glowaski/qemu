@@ -8,6 +8,7 @@
 #include <linux/wait.h>
 #include <linux/errno.h>
 #include <linux/ktime.h>
+#include <linux/hrtimer.h>
 #include <linux/sched.h>
 #include <linux/delay.h>
 
@@ -65,7 +66,13 @@ typedef struct hc_producer_device {
 
   struct mutex run_lock;
 
-  double cycles_per_ns;
+  /*
+   * TSC ticks per microsecond, integer. Kernel code is compiled with
+   * -mgeneral-regs-only (no SSE), so a double here fails to compile; the
+   * fixed-point form is accurate enough for naps at the scheduler's sleep
+   * floor (~4 us and up).
+   */
+  u64 cycles_per_us;
 } HCProducer;
 
 static irqreturn_t hc_irq(int irq, void *data) {
@@ -157,11 +164,13 @@ static int hc_producer_sleep(TransportMut self, uint64_t duration_in_cycles) {
   ktime_t expires;
   long ret;
 
-  if (prod->cycles_per_ns <= 0.0) {
-    return -ENOTSUP;
+  if (prod->cycles_per_us == 0) {
+    /* EOPNOTSUPP: the kernel has no ENOTSUP. */
+    return -EOPNOTSUPP;
   }
 
-  ns = (u64)((double)duration_in_cycles / prod->cycles_per_ns + 0.5);
+  ns = (duration_in_cycles * 1000 + prod->cycles_per_us / 2) /
+       prod->cycles_per_us; // cycles -> ns, rounded
   expires = ktime_add_ns(ns_to_ktime(ktime_get_ns()), (long)ns);
 
   /*
@@ -169,7 +178,7 @@ static int hc_producer_sleep(TransportMut self, uint64_t duration_in_cycles) {
    * MSI-X (packet) doorbell is NOT waited on, so packets never interrupt
    * the nap.
    */
-  ret = schedule_hrtimeout_range_k(&expires, 0, TASK_INTERRUPTIBLE);
+  ret = schedule_hrtimeout_range(&expires, 0, TASK_INTERRUPTIBLE);
   if (ret < 0) {
     return CRINTERRUPTED;
   }
@@ -369,8 +378,7 @@ static int hc_producer_probe(struct pci_dev *pdev,
     usleep_range(10000, 10000); // ~10 ms
     t1 = read_tsc();
     n1 = ktime_get_ns();
-    prod->cycles_per_ns = (n1 > n0) ? (double)(t1 - t0) / (double)(n1 - n0)
-                                    : 0.0;
+    prod->cycles_per_us = (n1 > n0) ? ((t1 - t0) * 1000) / (n1 - n0) : 0;
   }
 
   return 0;
