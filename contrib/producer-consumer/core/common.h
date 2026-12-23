@@ -2,7 +2,6 @@
 #define PC_CORE_COMMON_H
 
 #include "core.h"
-#include <stdint.h>
 
 //
 // Preprocessor constants (not a C enum) so the run loops can
