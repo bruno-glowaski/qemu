@@ -375,6 +375,12 @@ def drive_guest(args, guest):
         # out-of-tree build was aimed at the wrong directory. Set PWD
         # explicitly (and pass M/MO, which the outer make honours) so the build
         # does not depend on the shell's location.
+        # Drop previous build output first. The checkout may carry a .ko built
+        # against another kernel, and "make clean" does not remove it, so
+        # insmod would fail with a module_layout mismatch.
+        guest.run(f"rm -f {args.guest_src}/*.ko {args.guest_src}/*.o "
+                  f"{args.guest_src}/*.mod* {args.guest_src}/.??*.cmd",
+                  args.step_timeout)
         guest.run(f"PWD={args.guest_src} make -C {args.guest_src} "
                   f"KDIR={args.guest_kdir} M={args.guest_src} "
                   f"MO={args.guest_src}/build modules", args.build_timeout)
@@ -530,6 +536,10 @@ def shutdown(args, proc, console, qmp):
         try:
             qmp.command("system_powerdown")
             if qmp.wait_event("SHUTDOWN", args.shutdown_timeout) or proc.poll() is not None:
+                try:
+                    proc.wait(timeout=30)  # qemu exits on its own after ACPI
+                except subprocess.TimeoutExpired:
+                    pass
                 return
             log("QMP shutdown did not complete; falling back to the shell")
         except (RunError, OSError) as exc:
@@ -595,7 +605,7 @@ def main():
             log(f"FAILED: {exc}")
             if console is not None:
                 log("guest kernel log:\n" + guest_cmd(console,
-                                                    "sudo dmesg | tail -n 25"))
+                                                    "uname -r; sudo dmesg | tail -n 25"))
                 log("cloud-init:\n" + guest_cmd(console,
                                                 "cloud-init status; "
                                                 "sudo tail -n 30 "
