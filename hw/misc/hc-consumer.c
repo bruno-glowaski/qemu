@@ -381,6 +381,7 @@ static int get_tsc_info_for(CPUState *cpu, uint64_t *offset) {
 
 static void *consume(void *opaque) {
   int res;
+  Error *local_err = NULL;
   HCConsumer *cons = opaque;
 
   const ConsumerInfo info = {
@@ -392,11 +393,11 @@ static void *consume(void *opaque) {
 
   res = run_consumer(&info);
 
-  int fd =
-      qemu_create(cons->config.output_path, O_WRONLY | O_CREAT | O_APPEND,
-                 0644, NULL);
+  /* Append this run's events; qemu_create() adds O_CREAT itself. */
+  int fd = qemu_create(cons->config.output_path, O_WRONLY | O_APPEND, 0644,
+                       &local_err);
   if (fd < 0) {
-    error_report("failed to create output file: %s", strerror(errno));
+    error_report_err(local_err);
     goto skip_output;
   }
   uint64_t tsc_offset;
