@@ -400,11 +400,20 @@ static void *consume(void *opaque) {
     error_report_err(local_err);
     goto skip_output;
   }
-  uint64_t tsc_offset;
+  uint64_t tsc_offset = 0;
   res = get_tsc_info_for(first_cpu, &tsc_offset);
   if (res < 0) {
-    error_report("failed to read tsc info: %s", strerror(res));
-    goto skip_output;
+    if (res == -EINVAL || res == -ENOTTY) {
+      /*
+       * KVM without the TSC-ctrl attribute. Nothing in the machine applies a
+       * TSC offset, so guest and host share one TSC and 0 is the right value.
+       */
+      warn_report("hc-consumer: cannot read the tsc offset (%s), assuming 0",
+                  strerror(-res));
+    } else {
+      error_report("failed to read tsc info: %s", strerror(-res));
+      goto skip_output;
+    }
   }
 
   info_report("hc-consumer: tsc info (offset: %lu)", tsc_offset);
